@@ -1,9 +1,18 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-import joblib
 import plotly.express as px
 import plotly.graph_objects as go
+
+from sklearn.model_selection import train_test_split
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import Ridge
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.neural_network import MLPRegressor
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 
 st.set_page_config(
     page_title="Superstore ERP & SCM - Pronóstico ML",
@@ -11,17 +20,84 @@ st.set_page_config(
     layout="wide"
 )
 
-@st.cache_resource
-def cargar_artefactos():
-    return joblib.load('modelo_superstore.joblib')
+@st.cache_resource(show_spinner="Entrenando modelos y preparando tablero...")
+def cargar_y_entrenar():
+    df = pd.read_csv('train.csv')
+    df['Order Date'] = pd.to_datetime(df['Order Date'], format='mixed', dayfirst=True)
+    df['Ship Date'] = pd.to_datetime(df['Ship Date'], format='mixed', dayfirst=True)
+    df = df.drop_duplicates()
 
-data = cargar_artefactos()
+    df['Processing Time'] = (df['Ship Date'] - df['Order Date']).dt.days
+    df['Order Month'] = df['Order Date'].dt.month
+    df['Order Year'] = df['Order Date'].dt.year
+    df['Order DayOfWeek'] = df['Order Date'].dt.dayofweek
+    df['Is_Weekend'] = (df['Order DayOfWeek'] >= 5).astype(int)
+
+    features = [
+        'Ship Mode', 'Segment', 'Region', 'State',
+        'Category', 'Sub-Category', 'Processing Time',
+        'Order Month', 'Order Year', 'Order DayOfWeek', 'Is_Weekend'
+    ]
+    target = 'Sales'
+
+    X = df[features].copy()
+    y = df[target].copy()
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.20, random_state=42)
+
+    num_cols = ['Processing Time', 'Order Month', 'Order Year', 'Order DayOfWeek', 'Is_Weekend']
+    cat_cols = ['Ship Mode', 'Segment', 'Region', 'State', 'Category', 'Sub-Category']
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ('num', Pipeline([('imputer', SimpleImputer(strategy='median')), ('scaler', StandardScaler())]), num_cols),
+            ('cat', Pipeline([('imputer', SimpleImputer(strategy='most_frequent')), ('onehot', OneHotEncoder(handle_unknown='ignore', sparse_output=False))]), cat_cols)
+        ]
+    )
+
+    modelos_def = {
+        '1. Regresión Ridge (Lineal)': Ridge(alpha=10.0, random_state=42),
+        '2. Gradient Boosting Regressor (Ensamble)': GradientBoostingRegressor(
+            n_estimators=200, max_depth=5, learning_rate=0.05, subsample=0.8, random_state=42
+        ),
+        '3. Red Neuronal MLP (Deep Learning)': MLPRegressor(
+            hidden_layer_sizes=(128, 64, 32), activation='relu', solver='adam',
+            alpha=0.01, max_iter=300, early_stopping=True, validation_fraction=0.15, random_state=42
+        )
+    }
+
+    resultados = []
+    pipelines_entrenados = {}
+    for nombre, modelo in modelos_def.items():
+        pipe = Pipeline([('preprocessor', preprocessor), ('regressor', modelo)])
+        pipe.fit(X_train, y_train)
+        y_pred = np.maximum(0, pipe.predict(X_test))
+        resultados.append({
+            'Modelo': nombre,
+            'RMSE (USD)': round(float(np.sqrt(mean_squared_error(y_test, y_pred))), 2),
+            'MAE (USD)': round(float(mean_absolute_error(y_test, y_pred)), 2),
+            'R2 (%)': round(float(r2_score(y_test, y_pred) * 100), 2)
+        })
+        pipelines_entrenados[nombre] = pipe
+
+    return {
+        'modelos': pipelines_entrenados,
+        'metricas': pd.DataFrame(resultados),
+        'categorias': sorted(df['Category'].unique().tolist()),
+        'subcategorias_por_cat': df.groupby('Category')['Sub-Category'].unique().apply(list).to_dict(),
+        'regiones': sorted(df['Region'].unique().tolist()),
+        'estados_por_region': df.groupby('Region')['State'].unique().apply(list).to_dict(),
+        'ship_modes': sorted(df['Ship Mode'].unique().tolist()),
+        'segmentos': sorted(df['Segment'].unique().tolist()),
+        'datos_eda': df[['Order Date', 'Order Year', 'Order Month', 'Region', 'State', 'Category', 'Sub-Category', 'Ship Mode', 'Processing Time', 'Sales']]
+    }
+
+data = cargar_y_entrenar()
 df_eda = data['datos_eda']
 df_metricas = data['metricas']
 modelos = data['modelos']
 
 st.title("📦 Pronóstico de Demanda Empresarial (Retail Superstore)")
-st.markdown("**CUN | Especialización en Inteligencia Artificial — Proyecto Integrador ACA N° 1**")
+st.markdown("*CUN | Especialización en Inteligencia Artificial — Proyecto Integrador ACA N° 1*")
 st.caption("Integrantes: Diana Paola Salazar · Cesar Alberto Ochoa · Jeison Andres Coronado · Carlos Eduardo Gomez · Deimer Perez")
 
 tab1, tab2, tab3 = st.tabs([
@@ -41,26 +117,17 @@ with tab1:
     col_a, col_b = st.columns(2)
     with col_a:
         ventas_cat = df_eda.groupby('Category', as_index=False)['Sales'].sum()
-        fig_cat = px.bar(
-            ventas_cat, x='Category', y='Sales', color='Category',
-            title="Ventas Totales por Categoría", text_auto='.2s'
-        )
+        fig_cat = px.bar(ventas_cat, x='Category', y='Sales', color='Category', title="Ventas Totales por Categoría", text_auto='.2s')
         st.plotly_chart(fig_cat, use_container_width=True)
 
     with col_b:
         ventas_reg = df_eda.groupby('Region', as_index=False)['Sales'].sum()
-        fig_reg = px.pie(
-            ventas_reg, names='Region', values='Sales',
-            title="Distribución de Ventas por Región", hole=0.4
-        )
+        fig_reg = px.pie(ventas_reg, names='Region', values='Sales', title="Distribución de Ventas por Región", hole=0.4)
         st.plotly_chart(fig_reg, use_container_width=True)
 
     ventas_tiempo = df_eda.groupby(['Order Year', 'Order Month'], as_index=False)['Sales'].sum()
     ventas_tiempo['Periodo'] = ventas_tiempo['Order Year'].astype(str) + '-' + ventas_tiempo['Order Month'].astype(str).str.zfill(2)
-    fig_line = px.line(
-        ventas_tiempo, x='Periodo', y='Sales', markers=True,
-        title="Evolución Mensual de Ventas (Estacionalidad Q4)"
-    )
+    fig_line = px.line(ventas_tiempo, x='Periodo', y='Sales', markers=True, title="Evolución Mensual de Ventas (Estacionalidad Q4)")
     st.plotly_chart(fig_line, use_container_width=True)
 
 with tab2:
@@ -77,16 +144,13 @@ with tab2:
         st.plotly_chart(fig_err, use_container_width=True)
 
     with col_m2:
-        fig_r2 = px.bar(
-            df_metricas, x='Modelo', y='R2 (%)', color='Modelo',
-            title="Varianza Explicada R² (%) (Mayor es mejor)", text='R2 (%)'
-        )
+        fig_r2 = px.bar(df_metricas, x='Modelo', y='R2 (%)', color='Modelo', title="Varianza Explicada R² (%) (Mayor es mejor)", text='R2 (%)')
         st.plotly_chart(fig_r2, use_container_width=True)
 
     st.info(
-        "**Hallazgo Técnico y Auditoría:** La **Red Neuronal MLP** logra el menor error absoluto medio (**MAE = $237.61**) "
-        "y la **Regresión Ridge** el menor **RMSE ($743.01)** y mayor **R² (17.41%)**. La auditoría por región revela que "
-        "**South** (región con menor cobertura: 16.31% de órdenes) presenta el mayor error medio ($328.86), evidenciando un sesgo de subrepresentación."
+        "*Hallazgo Técnico y Auditoría:* La *Red Neuronal MLP* logra el menor error absoluto medio (*MAE ≈ $237.61*) "
+        "y la *Regresión Ridge* el menor *RMSE (≈ $743.01)* y mayor *R² (≈ 17.41%)*. La auditoría por región revela que "
+        "*South* (región con menor cobertura: 16.31% de órdenes) presenta el mayor error medio ($328.86), evidenciando un sesgo de subrepresentación."
     )
 
 with tab3:
